@@ -1,0 +1,50 @@
+﻿# ============================================================
+# Russian MiniMind-O v4 — Complete Dependencies
+# Python ≥3.10, CUDA ≥11.8, Windows
+# ============================================================
+
+# --- Core DL Framework ---
+torch>=2.1.0
+torchaudio>=2.1.0
+
+# --- HuggingFace Ecosystem ---
+transformers>=4.40.0
+tokenizers>=0.19.0
+datasets>=2.18.0
+accelerate>=0.28.0
+huggingface_hub>=0.20.0
+
+# --- Audio Processing ---
+librosa>=0.10.0
+soundfile>=0.12.0
+pydub>=0.25.0
+
+# --- Data Processing ---
+pyarrow>=14.0.0
+pandas>=2.0.0
+numpy>=1.24.0
+scipy>=1.10.0
+tqdm>=4.65.0
+
+# --- Dedup & Filtering ---
+fasttext-wheel>=0.9.0
+datasketch>=1.6.0
+
+# --- Mimi Codec (Kyutai Moshi) ---
+moshi>=0.1.0
+
+# --- TTS (XTTS-v2) ---
+coqui-tts>=0.24.0
+
+# --- Speaker Embedding ---
+modelscope>=1.14.0
+
+# --- Training Monitor & WebUI ---
+tensorboard>=2.14.0
+gradio>=4.0.0
+
+# --- Optional: Qwen3 inference for synthetic data ---
+# vllm  (Windows requires WSL2; use transformers directly as fallback)
+
+# --- Optional: independent ASR evaluation ---
+# nemo_toolkit  (heavy, install only when needed)

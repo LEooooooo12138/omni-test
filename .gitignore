@@ -1,0 +1,12 @@
+# Large binary files ? DO NOT track in git
+resource/data/models/
+resource/data/text/
+resource/data/speech/
+
+# Downloaded archives
+*.zip
+
+# Temp scripts
+dl_py.js
+download_py.js
+find_py.js
