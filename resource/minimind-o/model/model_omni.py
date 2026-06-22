@@ -1,4 +1,8 @@
-import os, math, torch, soundfile as sf, librosa, warnings, numpy as np, onnxruntime as ort, logging, contextlib, io
+import os, math, torch, soundfile as sf, librosa, warnings, numpy as np, logging, contextlib, io
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None
 from types import SimpleNamespace
 from torch import nn
 from torch.nn import functional as F
@@ -15,7 +19,7 @@ class OmniConfig(MiniMindConfig):
         self.talker_hidden_size = kwargs.get("talker_hidden_size", 768)
         self.audio_ids = kwargs.get("audio_ids", [16]) # "<|audio_pad|>" token id
         self.audio_special_token = kwargs.get("audio_special_token", "<|audio_pad|>")
-        self.audio_hidden_size = kwargs.get("audio_hidden_size", 512)
+        self.audio_hidden_size = kwargs.get("audio_hidden_size", 1280)
         self.audio_vocab_size = kwargs.get("audio_vocab_size", 2112)
         self.audio_pad_token = kwargs.get("audio_pad_token", 2049)
         self.audio_stop_token = kwargs.get("audio_stop_token", 2050)
@@ -84,6 +88,13 @@ class SenseVoiceAudioProcessor:
             fbank, flen = self.frontend(wav, torch.tensor([wav.size(1)]))
         return SimpleNamespace(input_features=fbank, attention_mask=(torch.arange(fbank.size(1)) < flen[0]).long().unsqueeze(0))
 
+class WhisperAudioProcessor:
+    """Wraps WhisperFeatureExtractor to match SenseVoice interface."""
+    def __init__(self, feature_extractor): self.fe = feature_extractor
+    def __call__(self, wav, sampling_rate=16000, return_tensors="pt", return_attention_mask=True, **kwargs):
+        if isinstance(wav, np.ndarray): wav = wav.squeeze() if wav.ndim > 1 else wav
+        return self.fe(wav, sampling_rate=sampling_rate, return_tensors="pt", return_attention_mask=True)
+
 
 class TalkerModule(nn.Module):
     def __init__(self, config):
@@ -104,7 +115,7 @@ class TalkerModule(nn.Module):
 
 class MiniMindOmni(MiniMindForCausalLM):
     config_class = OmniConfig
-    def __init__(self, config: OmniConfig = None, audio_encoder_path="./model/SenseVoiceSmall", vision_model_path="./model/siglip2-base-p32-256-ve"):
+    def __init__(self, config: OmniConfig = None, audio_encoder_path="./model/whisper-large-v3", vision_model_path="./model/siglip2-base-p32-256-ve"):
         config = config or OmniConfig()
         super().__init__(config)
         object.__setattr__(self, 'thinker', self.model)  # alias: self.thinker == self.model
@@ -113,7 +124,7 @@ class MiniMindOmni(MiniMindForCausalLM):
         self.audio_proj = MMAudioProjector(config.audio_hidden_size, config.hidden_size)
         self.vision_proj = MMVisionProjector(config.image_hidden_size, config.hidden_size, target_tokens=config.image_token_len)
         self.audio_pad_token, self.audio_stop_token, self.audio_spk_token = config.audio_pad_token, config.audio_stop_token, config.audio_spk_token
-        audio_encoder, audio_processor = self.load_sensevoice(audio_encoder_path)
+        audio_encoder, audio_processor = self.load_whisper_encoder(audio_encoder_path)
         object.__setattr__(self, 'audio_encoder', audio_encoder)
         object.__setattr__(self, 'audio_processor', audio_processor)
         vision_encoder, vision_processor = self.load_vision(vision_model_path)
@@ -134,28 +145,51 @@ class MiniMindOmni(MiniMindForCausalLM):
         for p in encoder.parameters(): p.requires_grad = False
         return encoder.eval().float(), SenseVoiceAudioProcessor(frontend.eval())
 
+    @staticmethod
+    def load_whisper_encoder(path):
+        """Load Whisper-large-v3 encoder + feature extractor."""
+        from transformers import WhisperModel, WhisperFeatureExtractor
+        try:
+            model = WhisperModel.from_pretrained(path)
+        except (OSError, ValueError):
+            model = WhisperModel.from_pretrained("openai/whisper-large-v3")
+        encoder = model.encoder
+        for p in encoder.parameters():
+            p.requires_grad = False
+        try:
+            processor = WhisperFeatureExtractor.from_pretrained(path)
+        except (OSError, ValueError):
+            processor = WhisperFeatureExtractor.from_pretrained("openai/whisper-large-v3")
+        return encoder.eval().half(), WhisperAudioProcessor(processor)
+
     @torch.compiler.disable
     def encode_audio_inputs(self, audio_inputs, audio_lens=None):
+        """Whisper: audio_inputs = (B, 128, T) mel, encode via WhisperEncoder."""
         if (audio_inputs is None) or (self.audio_encoder is None) or (not audio_inputs.any()): return None
         batch_mask = audio_inputs.flatten(1).any(1)
         enc_dtype = next(self.audio_encoder.parameters()).dtype
-        valid_fbank = audio_inputs[batch_mask].to(dtype=enc_dtype)
-        if audio_lens is not None:
-            valid_lens = audio_lens[batch_mask].to(valid_fbank.device)
-        else:
-            valid_lens = torch.tensor([valid_fbank.size(1)] * valid_fbank.size(0), device=valid_fbank.device)
+        valid_mels = [audio_inputs[i] for i in range(audio_inputs.size(0)) if batch_mask[i]]
+        max_len = max(m.size(1) for m in valid_mels)
+        n_mels = audio_inputs.size(1)
+        padded = torch.zeros(len(valid_mels), n_mels, max_len, dtype=enc_dtype, device=audio_inputs.device)
+        attn_mask = torch.zeros(len(valid_mels), max_len, dtype=torch.long, device=audio_inputs.device)
+        for i, mel in enumerate(valid_mels):
+            t = mel.size(1)
+            padded[i, :, :t] = mel.to(dtype=enc_dtype)
+            attn_mask[i, :t] = 1
         with torch.no_grad():
-            emb, _ = self.audio_encoder(valid_fbank, valid_lens)
+            out = self.audio_encoder(input_features=padded, attention_mask=attn_mask)
+            emb = out.last_hidden_state
         proj_dtype = next(self.audio_proj.parameters()).dtype
-        emb_list = [self.audio_proj(emb[i, :max(1, min(valid_lens[i].item(), emb.size(1)))].unsqueeze(0).to(proj_dtype)).squeeze(0) for i in range(emb.size(0))]
+        emb_list = [self.audio_proj(emb[i].unsqueeze(0).to(proj_dtype)).squeeze(0) for i in range(emb.size(0))]
         if batch_mask.all(): return emb_list
-        out = [None] * audio_inputs.size(0)
+        out_list = [None] * audio_inputs.size(0)
         j = 0
         for i in range(audio_inputs.size(0)):
             if batch_mask[i]:
-                out[i] = emb_list[j]
+                out_list[i] = emb_list[j]
                 j += 1
-        return out
+        return out_list
 
     @torch.compiler.disable
     def inject_audio_features(self, tokens, h, audio_feats, seqlen):
@@ -401,6 +435,8 @@ class SileroVAD:
         opts = ort.SessionOptions()
         opts.inter_op_num_threads = opts.intra_op_num_threads = 1
         opts.log_severity_level = 4
+        if ort is None:
+            raise ImportError("onnxruntime required for SileroVAD. Install: pip install onnxruntime")
         self.session = ort.InferenceSession(path, providers=["CPUExecutionProvider"], sess_options=opts)
         self.h, self.c = np.zeros((2, 1, 64), dtype=np.float32), np.zeros((2, 1, 64), dtype=np.float32)
 

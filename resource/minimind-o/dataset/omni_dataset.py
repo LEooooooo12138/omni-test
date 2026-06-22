@@ -120,20 +120,20 @@ class OmniDataset(Dataset):
             wav = wav + pink * random.uniform(0.003, 0.015)
         return np.clip(wav, -1.0, 1.0).astype(np.float32)
 
-    def augment_mel(self, fbank):
-        # fbank: (T, 560) — SenseVoice LFR 后的特征（时间维在前，频率维在后）
-        T, D = fbank.shape
-        # SpecAugment频率遮蔽：随机抹掉1~64维，防止对特定频段过拟合
+    def augment_mel(self, mel):
+        # mel: (128, T) — Whisper mel spectrogram (freq dim first, time dim second)
+        F, T = mel.shape
+        # SpecAugment frequency masking: mask 1~16 mel bins
         if random.random() < 0.5:
-            f = random.randint(1, 64)
-            f0 = random.randint(0, D - f)
-            fbank[:, f0:f0 + f] = 0
-        # SpecAugment时间遮蔽：随机抹掉1~min(10,T)帧，提升对不完整输入的容错
+            f = random.randint(1, 16)
+            f0 = random.randint(0, F - f)
+            mel[f0:f0 + f, :] = 0
+        # SpecAugment time masking: mask 1~min(10,T) frames
         if random.random() < 0.5 and T > 1:
             t = random.randint(1, min(10, T))
             t0 = random.randint(0, T - t)
-            fbank[t0:t0 + t, :] = 0
-        return fbank
+            mel[:, t0:t0 + t] = 0
+        return mel
 
     def load_audio_inputs(self, audio_bytes):
         if not audio_bytes: return None, 0
@@ -248,7 +248,7 @@ class OmniDataset(Dataset):
         
         # 混合训练时，无音频样本返回dummy tensor保持batch索引尽可能对齐 (SenseVoice: T x 560)
         if audio_inputs is None and self.audio_processor:
-            audio_inputs = torch.zeros(1, 1, 560)
+            audio_inputs = torch.zeros(1, 128, 1)  # Whisper mel: 128 bins
             audio_len = 0
         if pixel_values is None and self.vision_processor:
             pixel_values = {'pixel_values': torch.zeros(1, 3, 256, 256)}
