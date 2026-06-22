@@ -1,12 +1,24 @@
-# Large binary files ? DO NOT track in git
-resource/data/models/
-resource/data/text/
-resource/data/speech/
+﻿# Large model artifacts
+outputs/
+resource/checkpoints/
+resource/out/
+*.pth
 
-# Downloaded archives
-*.zip
+# Python venv
+venv/
 
-# Temp scripts
-dl_py.js
-download_py.js
-find_py.js
+# HF cache (in-project)
+resource/data/models/CAM++/
+resource/data/models/XTTS-v2/
+resource/data/models/whisper-large-v3/
+resource/data/models/*.bin
+resource/data/speech/fleurs_ru/
+resource/data/speech/sft_a2a_ru.parquet
+resource/data/text/ru_corpus_clean.jsonl
+resource/data/text/wiki_ru.jsonl
+resource/data/text/wiki_parquet/
+resource/data/text/saiga_ru.jsonl
+
+# Wandb / logs
+wandb/
+*.log
