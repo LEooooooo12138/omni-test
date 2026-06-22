@@ -74,7 +74,7 @@ def load_hf_model(model_path):
         tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
         model = AutoModelForCausalLM.from_pretrained(model_path, trust_remote_code=True)
         vision_encoder, vision_processor = MiniMindOmni.load_vision(args.vision_model)
-        audio_encoder, audio_processor = MiniMindOmni.load_sensevoice(args.audio_encoder)
+        audio_encoder, audio_processor = MiniMindOmni.load_whisper_encoder(args.audio_encoder)
         object.__setattr__(model, 'vision_encoder', vision_encoder)
         object.__setattr__(model, 'vision_processor', vision_processor)
         object.__setattr__(model, 'audio_encoder', audio_encoder)
@@ -263,7 +263,7 @@ def launch_gradio(server_name="0.0.0.0", server_port=8888):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="MiniMind-O Gradio Demo")
     parser.add_argument('--load_from', default='./', type=str, help="transformers模型扫描目录")
-    parser.add_argument('--audio_encoder', default='../model/SenseVoiceSmall', type=str)
+    parser.add_argument('--audio_encoder', default='../model/whisper-large-v3', type=str)
     parser.add_argument('--vision_model', default='../model/siglip2-base-p32-256-ve', type=str)
     parser.add_argument('--mimi_path', default='../model/mimi', type=str)
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str)

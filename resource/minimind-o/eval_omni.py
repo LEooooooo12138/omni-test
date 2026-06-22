@@ -25,13 +25,13 @@ def init_model(args):
                 num_hidden_layers=args.num_hidden_layers, 
                 use_moe=bool(args.use_moe)
             ),
-            audio_encoder_path="./model/SenseVoiceSmall",
+            audio_encoder_path="./model/whisper-large-v3",
             vision_model_path="./model/siglip2-base-p32-256-ve"
         )
         model.load_state_dict(torch.load(ckp, map_location=args.device), strict=False)
     else:
         model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
-        model.audio_encoder, model.audio_processor = MiniMindOmni.load_sensevoice("./model/SenseVoiceSmall")
+        model.audio_encoder, model.audio_processor = MiniMindOmni.load_whisper_encoder("./model/whisper-large-v3")
         model.vision_encoder, model.vision_processor = MiniMindOmni.load_vision("./model/siglip2-base-p32-256-ve")
     log_model_params(model)
     if model.audio_encoder is not None: model.audio_encoder.to(args.device)
