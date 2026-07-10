@@ -17,6 +17,11 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from model.model_omni import OmniConfig
 from dataset.omni_dataset import OmniDataset
+try:
+    from peft import LoraConfig, get_peft_model, TaskType
+    HAS_PEFT = True
+except ImportError:
+    HAS_PEFT = False
 from trainer.trainer_utils import get_lr, Logger, is_main_process, init_distributed_mode, setup_seed, init_omni_model, omni_checkpoint, SkipBatchSampler, log_model_params
 
 warnings.filterwarnings('ignore')
@@ -31,8 +36,8 @@ def omni_collate_fn(batch):
     audio_lens = torch.tensor(audio_lens, dtype=torch.long)
     valid_audios = [a for a in audio_inputs if a is not None]
     if valid_audios:
-        max_t = max(a.size(1) for a in valid_audios)
-        padded = [a if a.size(1) == max_t else torch.nn.functional.pad(a, (0, 0, 0, max_t - a.size(1))) for a in valid_audios]
+        max_t = max(a.size(2) for a in valid_audios)
+        padded = [a if a.size(2) == max_t else torch.nn.functional.pad(a, (0, max_t - a.size(2), 0, 0)) for a in valid_audios]
         audio_inputs = torch.cat(padded, dim=0)
     else:
         audio_inputs = None
@@ -66,9 +71,12 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
                 pixel_values = pixel_values.to(args.device)
         spk_emb = spk_emb.to(args.device)
         last_step = step
-        lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate)
+        base_lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate)
         for param_group in optimizer.param_groups:
-            param_group['lr'] = lr
+            if param_group.get('is_talker_group', False):
+                param_group['lr'] = base_lr * args.talker_lr_multiplier
+            else:
+                param_group['lr'] = base_lr
 
         with autocast_ctx:
             res = model(input_ids, audio_inputs=audio_inputs, audio_lens=audio_lens, pixel_values=pixel_values, spk_emb=spk_emb)
@@ -78,6 +86,14 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
             text_loss_raw = loss_fct(res.logits.view(-1, res.logits.size(-1)), labels.view(-1))
             text_mask = (labels.view(-1) != -100).float()
             text_loss = (text_loss_raw * text_mask).sum() / (text_mask.sum() + 1e-9)
+            
+            # Inner Monologue loss: Talker hidden states predict text tokens
+            # Ref: Moshi (arXiv:2410.00037) - time-aligned text tokens as prefix
+            im_loss = torch.tensor(0.0, device=args.device)
+            if hasattr(res, 'talker_text_logits') and res.talker_text_logits is not None:
+                im_logits_flat = res.talker_text_logits.view(-1, res.talker_text_logits.size(-1))
+                im_loss_raw = loss_fct(im_logits_flat, labels.view(-1))
+                im_loss = (im_loss_raw * text_mask).sum() / (text_mask.sum() + 1e-9)
             
             # Audio loss
             audio_loss = res.audio_logits[0].sum() * 0
@@ -93,7 +109,7 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
                     audio_loss = audio_loss + weighted_loss.sum() / (msum + 1e-9)
             audio_loss = audio_loss / 8 
             
-            loss = (text_loss + audio_loss + res.aux_loss) / args.accumulation_steps
+            loss = (text_loss + audio_loss + args.im_loss_weight * im_loss + res.aux_loss) / args.accumulation_steps
 
         scaler.scale(loss).backward()
         if step % args.accumulation_steps == 0:
@@ -110,10 +126,12 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
             audio_loss_val = audio_loss.item() if isinstance(audio_loss, torch.Tensor) else 0
             current_lr = optimizer.param_groups[-1]['lr']
             eta_min = spend_time / max(step - start_step, 1) * (iters - step) // 60
-            Logger(f'Epoch:[{epoch+1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, text: {text_loss_val:.4f}, audio: {audio_loss_val:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
+            im_loss_val = im_loss.item() if isinstance(im_loss, torch.Tensor) else 0
+            Logger(f'Epoch:[{epoch+1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, text: {text_loss_val:.4f}, audio: {audio_loss_val:.4f}, im: {im_loss_val:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
             if wandb: 
                 wandb.log({"loss": current_loss, "text_loss": text_loss_val, 
-                          "audio_loss": audio_loss_val, "lr": current_lr, "epoch_time": eta_min})
+                          "audio_loss": audio_loss_val, "im_loss": im_loss_val,
+                          "lr": current_lr, "epoch_time": eta_min})
 
         if (step % args.save_interval == 0 or step == iters) and is_main_process():
             model.eval()
@@ -161,7 +179,13 @@ if __name__ == "__main__":
     parser.add_argument('--from_weight', default='llm', type=str, help="基于哪个权重训练，为none则不基于任何权重训练")
     parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="是否自动检测&续训（0=否，1=是）")
     parser.add_argument('--freeze_backbone', default='none', type=str, choices=['none', 'all', 'last1'], help="冻结主干模型: none=全量训练, all=只训练audio层, last1=只训练最后1层+audio层")
-    parser.add_argument('--mode', default='all', type=str, choices=['all', 'audio_proj', 'vision_proj'], help="训练模式: all=全量训练, audio_proj=只训练audio_proj, vision_proj=只训练vision_proj")
+    parser.add_argument('--mode', default='all', type=str, choices=['all', 'audio_proj', 'vision_proj', 'freeze_thinker', 'freeze_thinker_lora'], help="训练模式: all=全量训练, audio_proj=只训练audio_proj, vision_proj=只训练vision_proj, freeze_thinker=冻结Thinker训Talker, freeze_thinker_lora=LoRA微调Thinker+训Talker")
+    parser.add_argument('--talker_lr_multiplier', type=float, default=5.0, help="Talker学习率倍数 (Moshi: Depth Transformer 6-7x Temporal)")
+    parser.add_argument('--im_loss_weight', type=float, default=0.3, help="Inner Monologue loss权重")
+    parser.add_argument('--text_mask_prob', type=float, default=0.0, help="文本token mask概率 (0=关闭, 0.3=Moshi默认)")
+    parser.add_argument('--lora_r', type=int, default=8, help="LoRA rank")
+    parser.add_argument('--lora_alpha', type=int, default=16, help="LoRA alpha")
+    parser.add_argument('--lora_dropout', type=float, default=0.05, help="LoRA dropout")
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
     parser.add_argument("--wandb_project", type=str, default="MiniMind-O-SFT", help="wandb项目名")
     parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="是否使用torch.compile加速（0=否，1=是）")
@@ -215,6 +239,34 @@ if __name__ == "__main__":
     elif args.mode == 'vision_proj':
         for p in model.parameters(): p.requires_grad = False
         for p in model.vision_proj.parameters(): p.requires_grad = True
+    elif args.mode == 'freeze_thinker':
+        # Freeze Thinker + AudioProj + encoders, train only Talker
+        for p in model.parameters(): p.requires_grad = False
+        for p in model.talker.parameters(): p.requires_grad = True
+    elif args.mode == 'freeze_thinker_lora':
+        # Freeze all backbone, add LoRA to Thinker bridge+ layers, train Talker
+        # Ref: When Fine-Tuning Fails (arXiv:2603.10904) - LoRA on LLM backbone
+        #       improves DNS-MOS +0.42 and speaker similarity
+        if not HAS_PEFT:
+            raise ImportError('peft not installed. Run: pip install peft')
+        for p in model.parameters(): p.requires_grad = False
+        for p in model.talker.parameters(): p.requires_grad = True
+        # Unfreeze Thinker layers from bridge_layer onwards for LoRA
+        bridge = model.config.bridge_layer
+        for i, layer in enumerate(model.thinker.layers):
+            if i >= bridge:
+                for p in layer.parameters():
+                    p.requires_grad = True
+        lora_config = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            target_modules=['q_proj', 'v_proj'],
+            lora_dropout=args.lora_dropout,
+            bias='none',
+            task_type=TaskType.CAUSAL_LM,
+        )
+        model = get_peft_model(model, lora_config)
+        Logger(f'LoRA applied to Thinker layers {bridge}-{model.config.num_hidden_layers-1} | r={args.lora_r} alpha={args.lora_alpha}')
     log_model_params(model)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
     Logger(f'Trainable: {trainable:.2f}M | Mode: {args.mode} | Freeze: {args.freeze_backbone} | Compile: {"on" if args.use_compile else "off"}')
@@ -231,7 +283,22 @@ if __name__ == "__main__":
     
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
-    optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
+    # Grouped optimizer: Talker gets higher LR (Moshi: Depth Transformer 6-7x Temporal)
+    talker_params = []
+    other_params = []
+    for n, p in model.named_parameters():
+        if p.requires_grad:
+            if 'talker' in n:
+                talker_params.append(p)
+            else:
+                other_params.append(p)
+    param_groups = []
+    if talker_params:
+        param_groups.append({'params': talker_params, 'lr': args.learning_rate * args.talker_lr_multiplier, 'is_talker_group': True})
+    if other_params:
+        param_groups.append({'params': other_params, 'lr': args.learning_rate, 'is_talker_group': False})
+    optimizer = optim.AdamW(param_groups if param_groups else model.parameters(), lr=args.learning_rate)
+    Logger(f'Optimizer: Talker LR={args.learning_rate * args.talker_lr_multiplier:.2e} | Other LR={args.learning_rate:.2e} | Groups={len(param_groups)}')
     
     # ========== 6. 从ckp恢复状态 ==========
     start_epoch, start_step = 0, 0

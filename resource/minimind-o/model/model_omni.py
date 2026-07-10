@@ -107,7 +107,15 @@ class TalkerModule(nn.Module):
         self.codec_proj = nn.Sequential(nn.Linear(config.talker_hidden_size, config.talker_hidden_size), nn.GELU(), nn.Linear(config.talker_hidden_size, config.talker_hidden_size), RMSNorm(config.talker_hidden_size, eps=config.rms_norm_eps))
         self.embed_proj = nn.Sequential(nn.Linear(config.hidden_size, config.hidden_size), nn.GELU(), nn.Linear(config.hidden_size, config.talker_hidden_size), RMSNorm(config.talker_hidden_size, eps=config.rms_norm_eps))
         self.text_scale, self.audio_scale = nn.Parameter(torch.tensor(3.0)), nn.Parameter(torch.tensor(1.0))
+        # Text token signal: feed Thinker's text token embeddings directly to Talker
+        # Ref: Qwen3-Omni (arXiv:2509.17765) - discrete tokens = information-equivalent
+        # This gives Talker explicit "what to say" instead of ambiguous hidden states
+        self.text_token_proj = nn.Sequential(nn.Linear(config.hidden_size, config.hidden_size), nn.GELU(), nn.Linear(config.hidden_size, config.talker_hidden_size), RMSNorm(config.talker_hidden_size, eps=config.rms_norm_eps))
+        self.text_token_scale = nn.Parameter(torch.tensor(1.0))
         self.spk_proj = nn.Linear(config.spk_emb_size, config.talker_hidden_size, bias=False)
+        # Inner Monologue head: predict text tokens from Talker hidden states
+        # Ref: Moshi (arXiv:2410.00037) - time-aligned text tokens as prefix to audio
+        self.text_head = nn.Linear(config.talker_hidden_size, config.vocab_size, bias=False)
         freqs_cos, freqs_sin = precompute_freqs_cis(dim=self.talker_config.head_dim, end=config.max_position_embeddings, rope_base=config.rope_theta, rope_scaling=config.rope_scaling)
         self.register_buffer("freqs_cos", freqs_cos, persistent=False)
         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
@@ -332,12 +340,20 @@ class MiniMindOmni(MiniMindForCausalLM):
         if spk_emb is not None:
             spk_mask = (audio_ids[:, 0, :] == self.audio_spk_token).unsqueeze(-1)
             talker_emb = torch.where(spk_mask, self.talker.spk_proj(spk_emb).unsqueeze(1), talker_emb)
-        hidden_states = self.talker.embed_proj(bridge_states) * self.talker.text_scale + self.talker.codec_proj(talker_emb) * self.talker.audio_scale
+        # Talker input = bridge (structural) + text tokens (semantic) + audio codec
+        # text_ids contains the ground-truth text at each position (teacher forcing)
+        text_token_emb = self.thinker.embed_tokens(text_ids)
+        text_signal = self.talker.text_token_proj(text_token_emb) * self.talker.text_token_scale
+        bridge_signal = self.talker.embed_proj(bridge_states) * self.talker.text_scale
+        hidden_states = bridge_signal + text_signal + self.talker.codec_proj(talker_emb) * self.talker.audio_scale
         talker_pos_emb = (self.talker.freqs_cos[start_pos:start_pos + seq_length], self.talker.freqs_sin[start_pos:start_pos + seq_length])
         for layer, past_key_value in zip(self.talker.layers, past_key_values[n_thinker:]):
             hidden_states, present = layer(hidden_states, talker_pos_emb, past_key_value=past_key_value, use_cache=use_cache, attention_mask=attention_mask)
             presents.append(present)
         h_talker = self.talker.norm(hidden_states)
+
+        # Inner Monologue: Talker hidden states predict text tokens
+        talker_text_logits = self.talker.text_head(h_talker)
 
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         aux_loss = sum(l.mlp.aux_loss for l in list(self.thinker.layers) + list(self.talker.layers) if isinstance(l.mlp, MOEFeedForward))
@@ -347,6 +363,7 @@ class MiniMindOmni(MiniMindForCausalLM):
         
         out = MoeCausalLMOutputWithPast(aux_loss=aux_loss, logits=text_logits, past_key_values=presents)
         out.audio_logits = audio_logits
+        out.talker_text_logits = talker_text_logits
         return out
 
     @torch.inference_mode()

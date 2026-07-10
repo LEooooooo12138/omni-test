@@ -29,16 +29,16 @@ for wf in wav_files:
 
     rows.append({
         "conversations": conversations,
-        "question_audios": [audio_bytes],
-        "answer_audios": [],          # placeholder — filled by XTTS-v2 + Mimi
+        "question_audios": audio_bytes,
+        "answer_audios": b"",          # placeholder — filled by XTTS-v2 + Mimi
         "ref_audios": b"",            # placeholder — CAM++ ref
         "spk_emb": [0.0] * 192,       # placeholder — CAM++ (192d)
     })
 
 schema = pa.schema([
     ("conversations", pa.large_string()),
-    ("question_audios", pa.list_(pa.binary())),
-    ("answer_audios", pa.list_(pa.binary())),
+    ("question_audios", pa.binary()),
+    ("answer_audios", pa.binary()),
     ("ref_audios", pa.binary()),
     ("spk_emb", pa.list_(pa.float32())),
 ])

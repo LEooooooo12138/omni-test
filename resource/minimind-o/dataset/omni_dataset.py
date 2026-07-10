@@ -1,4 +1,4 @@
-import torch
+﻿import torch
 import os
 import math
 import random
@@ -51,7 +51,7 @@ class OmniDataset(Dataset):
                  scheduled_sampling=0.05,
                  image_token_len=64):
         super().__init__()
-        tables = [pa.Table.from_batches(pq.ParquetFile(p.strip()).iter_batches()) for p in data_path.split(',')]
+        tables = [pq.read_table(p.strip()) for p in data_path.split(',')]
         tables = [t.cast(pa.schema([f.with_type(pa.large_string()) if pa.types.is_string(f.type) else f for f in t.schema])) for t in tables]
         self.table = pa.concat_tables(tables, promote_options='default')
         self.tokenizer = tokenizer
@@ -210,8 +210,10 @@ class OmniDataset(Dataset):
 
     def __getitem__(self, index: int):
         conversations = json.loads(self.table['conversations'][index].as_py())
-        question_audios = self.table['question_audios'][index].as_py() if 'question_audios' in self.table.column_names else []
-        answer_audios = self.table['answer_audios'][index].as_py() if 'answer_audios' in self.table.column_names else []
+        qa_raw = self.table['question_audios'][index].as_py() if 'question_audios' in self.table.column_names else b""
+        question_audios = [qa_raw] if qa_raw else []
+        aa_raw = self.table['answer_audios'][index].as_py() if 'answer_audios' in self.table.column_names else b""
+        answer_audios = [aa_raw] if aa_raw else []
         image_bytes = self.table['image_bytes'][index].as_py() if 'image_bytes' in self.table.column_names else []
         if image_bytes and not isinstance(image_bytes, list): image_bytes = [image_bytes]
         ref_audios = self.table['ref_audios'][index].as_py() if 'ref_audios' in self.table.column_names else []
@@ -259,9 +261,10 @@ class OmniDataset(Dataset):
         if answer_audios and asst_count > 0 and asst_count <= len(answer_audios):
             tokens = answer_audios[asst_count - 1]
             if tokens:
+                tokens_int16 = np.frombuffer(tokens, dtype=np.int16)
                 audio_codes_8layers = [[] for _ in range(8)]
-                for i in range(0, len(tokens) - 7, 8):
-                    for j in range(8): audio_codes_8layers[j].append(tokens[i + j])
+                for i in range(0, len(tokens_int16) - 7, 8):
+                    for j in range(8): audio_codes_8layers[j].append(int(tokens_int16[i + j]))
                 for layer in audio_codes_8layers: layer.append(self.audio_stop_token)
                 last_audio_codes = audio_codes_8layers
         
@@ -291,11 +294,12 @@ class OmniDataset(Dataset):
             # spk_emb 占位 + ref_codes 右对齐（50% 概率 drop ref_codes，只保留 spk）
             has_spk = bool(spk_emb_raw)
             has_ref = bool(ref_audios) and random.random() > 0.5
+            ref_audios_int16 = np.frombuffer(ref_audios, dtype=np.int16) if has_ref else None
             spk_reserve = 1 if has_spk else 0
             if has_ref:
                 ref_codes = [[] for _ in range(8)]
-                for i in range(0, len(ref_audios) - 7, 8):
-                    for j in range(8): ref_codes[j].append(ref_audios[i + j])
+                for i in range(0, len(ref_audios_int16) - 7, 8):
+                    for j in range(8): ref_codes[j].append(int(ref_audios_int16[i + j]))
                 ref_len = len(ref_codes[0])
                 ref_start = max(spk_reserve, assistant_start - ref_len)
                 for layer_idx in range(8):
