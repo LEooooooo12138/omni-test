@@ -1,4 +1,4 @@
-﻿# Large model artifacts
+# Large model artifacts
 outputs/
 resource/checkpoints/
 resource/out/
@@ -7,17 +7,8 @@ resource/out/
 # Python venv
 venv/
 
-# HF cache (in-project)
-resource/data/models/CAM++/
-resource/data/models/XTTS-v2/
-resource/data/models/whisper-large-v3/
-resource/data/models/*.bin
-resource/data/speech/fleurs_ru/
-resource/data/speech/sft_a2a_ru.parquet
-resource/data/text/ru_corpus_clean.jsonl
-resource/data/text/wiki_ru.jsonl
-resource/data/text/wiki_parquet/
-resource/data/text/saiga_ru.jsonl
+# Data (large, untracked)
+resource/data/
 
 # Wandb / logs
 wandb/
